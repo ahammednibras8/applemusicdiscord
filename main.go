@@ -47,6 +47,23 @@ const (
 
 	// iTunesSearchURL - Base URL for artwork lookups
 	iTunesSearchURL = "https://itunes.apple.com/search"
+
+	// ReconnectInitialBackoff - Initial delay before retrying a failed Discord reconnect
+	ReconnectInitialBackoff = 1 * time.Second
+
+	// ReconnectMaxBackoff - Maximum delay between Discord reconnect attempts
+	ReconnectMaxBackoff = 60 * time.Second
+
+	// MaxReconnectAttempts - Maximum immediate reconnect attempts after an IPC error
+	MaxReconnectAttempts = 3
+)
+
+var (
+	nowFunc         = time.Now
+	sleepFunc       = time.Sleep
+	getPlayerState  = GetPlayerState
+	getCurrentTrack = GetCurrentTrack
+	fetchArtworkURL = FetchArtworkURL
 )
 
 // ============================================================================
@@ -311,14 +328,24 @@ func FetchArtworkURL(artist, album string) (string, error) {
 // Discord RPC Bridge
 // ============================================================================
 
+// rpcClient defines the Discord RPC operations used by Bridge
+type rpcClient interface {
+	Login() error
+	Logout()
+	SetActivity(activity discord.Activity) error
+	ClearActivity() error
+}
+
 // Bridge manages the connection between Apple Music and Discord
 type Bridge struct {
-	cache     *ArtworkCache
-	client    *discord.Client
-	connected bool
-	lastTrack *Track
-	lastState PlayerState
-	mu        sync.Mutex
+	cache             *ArtworkCache
+	client            rpcClient
+	connected         bool
+	lastTrack         *Track
+	lastState         PlayerState
+	reconnectFailures int
+	nextRetryAt       time.Time
+	mu                sync.Mutex
 }
 
 // NewBridge creates a new Bridge instance
@@ -330,22 +357,118 @@ func NewBridge() *Bridge {
 	}
 }
 
-// Connect establishes connection to Discord RPC
-func (b *Bridge) Connect() error {
+func reconnectBackoff(failures int) time.Duration {
+	if failures <= 0 {
+		return 0
+	}
+	delay := ReconnectInitialBackoff
+	for i := 1; i < failures && delay < ReconnectMaxBackoff; i++ {
+		delay *= 2
+		if delay > ReconnectMaxBackoff {
+			delay = ReconnectMaxBackoff
+		}
+	}
+	return delay
+}
+
+// IsConnected reports whether the bridge has an active Discord RPC session
+func (b *Bridge) IsConnected() bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	return b.connected
+}
 
+// LastState returns the last successfully handled player state
+func (b *Bridge) LastState() PlayerState {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.lastState
+}
+
+func (b *Bridge) setLastState(state PlayerState, track *Track) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.lastState = state
+	if track == nil {
+		b.lastTrack = nil
+		return
+	}
+	trackCopy := *track
+	b.lastTrack = &trackCopy
+}
+
+func (b *Bridge) invalidateLocked() {
+	b.client.Logout()
+	b.connected = false
+	b.lastTrack = nil
+	b.lastState = StateNotRunning
+}
+
+func (b *Bridge) connectLocked(ignoreBackoff bool) error {
 	if b.connected {
 		return nil
 	}
 
+	now := nowFunc()
+	if !ignoreBackoff && !b.nextRetryAt.IsZero() && now.Before(b.nextRetryAt) {
+		return fmt.Errorf("discord reconnect backoff active until %s", b.nextRetryAt.Format(time.TimeOnly))
+	}
+
 	if err := b.client.Login(); err != nil {
+		b.client.Logout()
+		b.connected = false
+		b.reconnectFailures++
+		b.nextRetryAt = nowFunc().Add(reconnectBackoff(b.reconnectFailures))
 		return fmt.Errorf("failed to connect to Discord: %w", err)
 	}
 
 	b.connected = true
+	b.reconnectFailures = 0
+	b.nextRetryAt = time.Time{}
 	log.Println("✓ Connected to Discord RPC")
 	return nil
+}
+
+func (b *Bridge) retryAfterErrorLocked(action string, op func() error) error {
+	var lastErr error
+	for attempt := 1; attempt <= MaxReconnectAttempts; attempt++ {
+		b.invalidateLocked()
+
+		if attempt > 1 {
+			delay := reconnectBackoff(attempt - 1)
+			if delay > 0 {
+				sleepFunc(delay)
+			}
+		}
+
+		if err := b.connectLocked(true); err != nil {
+			lastErr = err
+			b.reconnectFailures = attempt
+			b.nextRetryAt = nowFunc().Add(reconnectBackoff(attempt))
+			log.Printf("⚠️  Reconnect attempt %d/%d failed: %v", attempt, MaxReconnectAttempts, err)
+			continue
+		}
+
+		if err := op(); err != nil {
+			lastErr = err
+			b.invalidateLocked()
+			b.reconnectFailures = attempt
+			b.nextRetryAt = nowFunc().Add(reconnectBackoff(attempt))
+			log.Printf("⚠️  Failed to %s after reconnect (attempt %d/%d): %v", action, attempt, MaxReconnectAttempts, err)
+			continue
+		}
+
+		return nil
+	}
+
+	return lastErr
+}
+
+// Connect establishes connection to Discord RPC
+func (b *Bridge) Connect() error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.connectLocked(false)
 }
 
 // Disconnect closes the Discord RPC connection
@@ -354,34 +477,45 @@ func (b *Bridge) Disconnect() {
 	defer b.mu.Unlock()
 
 	if !b.connected {
+		b.client.Logout()
 		return
 	}
 
-	b.client.Logout()
-	b.connected = false
+	b.invalidateLocked()
 	log.Println("✓ Disconnected from Discord RPC")
 }
 
 // ClearPresence removes the current activity from Discord
-func (b *Bridge) ClearPresence() {
+func (b *Bridge) ClearPresence() error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
 	if !b.connected {
-		return
+		return nil
 	}
 
-	b.client.ClearActivity()
+	if err := b.client.ClearActivity(); err != nil {
+		log.Printf("⚠️  Failed to clear Discord presence: %v (attempting reconnect)", err)
+		if retryErr := b.retryAfterErrorLocked("clear Discord presence", b.client.ClearActivity); retryErr != nil {
+			return retryErr
+		}
+	}
+
 	log.Println("✓ Cleared Discord presence")
+	return nil
 }
 
 // UpdatePresence updates the Discord Rich Presence with current track info
-func (b *Bridge) UpdatePresence(track *Track, state PlayerState) {
+func (b *Bridge) UpdatePresence(track *Track, state PlayerState) error {
+	if track == nil {
+		return fmt.Errorf("track is nil")
+	}
+
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
 	if !b.connected {
-		return
+		return fmt.Errorf("not connected to Discord")
 	}
 
 	// Fetch or retrieve cached artwork URL
@@ -392,7 +526,7 @@ func (b *Bridge) UpdatePresence(track *Track, state PlayerState) {
 		// Fetch synchronously - block until we have artwork
 		// This ensures Discord gets the artwork on first track detection
 		log.Printf("🔍 Fetching artwork for: %s - %s", track.Artist, track.Album)
-		if url, err := FetchArtworkURL(track.Artist, track.Album); err == nil {
+		if url, err := fetchArtworkURL(track.Artist, track.Album); err == nil {
 			b.cache.Set(track.Artist, track.Album, url)
 			artworkURL = url
 			log.Printf("📀 Cached artwork: %s", artworkURL)
@@ -401,43 +535,57 @@ func (b *Bridge) UpdatePresence(track *Track, state PlayerState) {
 		}
 	}
 
-	// Calculate end timestamp for Discord progress bar
-	// Only Discord handles the animation from here
-	remainingSeconds := track.Duration - track.PlayerPosition
-	endTime := time.Now().Add(time.Duration(remainingSeconds) * time.Second)
+	sendActivity := func() error {
+		// Calculate end timestamp for Discord progress bar
+		// Only Discord handles the animation from here
+		remainingSeconds := track.Duration - track.PlayerPosition
+		endTime := nowFunc().Add(time.Duration(remainingSeconds) * time.Second)
 
-	// Build the activity with Type 2 = Listening
-	activity := discord.Activity{
-		Type:       discord.ActivityTypeListening, // "Listening to" badge!
-		Details:    track.Name,
-		State:      fmt.Sprintf("by %s", track.Artist),
-		LargeImage: artworkURL,
-		LargeText:  track.Album,
-		Timestamps: &discord.Timestamps{
-			End: &endTime,
-		},
+		// Build the activity with Type 2 = Listening
+		activity := discord.Activity{
+			Type:       discord.ActivityTypeListening, // "Listening to" badge!
+			Details:    track.Name,
+			State:      fmt.Sprintf("by %s", track.Artist),
+			LargeImage: artworkURL,
+			LargeText:  track.Album,
+			Timestamps: &discord.Timestamps{
+				End: &endTime,
+			},
+		}
+
+		return b.client.SetActivity(activity)
 	}
 
-	if err := b.client.SetActivity(activity); err != nil {
-		log.Printf("⚠️  Failed to update Discord presence: %v", err)
-		return
+	if err := sendActivity(); err != nil {
+		log.Printf("⚠️  Failed to update Discord presence: %v (attempting reconnect)", err)
+		if retryErr := b.retryAfterErrorLocked("update Discord presence", sendActivity); retryErr != nil {
+			return retryErr
+		}
 	}
+
+	trackCopy := *track
+	b.lastTrack = &trackCopy
+	b.lastState = state
 
 	log.Printf("🎵 Now playing: %s - %s (%s)", track.Name, track.Artist, track.Album)
 	if artworkURL != "" {
 		log.Printf("🖼️  Artwork URL: %s", artworkURL)
 	}
+	return nil
 }
 
 // ShouldUpdate determines if a presence update is needed
 func (b *Bridge) ShouldUpdate(track *Track, state PlayerState) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
 	// Always update if state changed
 	if state != b.lastState {
 		return true
 	}
 
 	// Update if track changed
-	if b.lastTrack == nil || !track.Equals(*b.lastTrack) {
+	if b.lastTrack == nil || (track != nil && !track.Equals(*b.lastTrack)) {
 		return true
 	}
 
@@ -483,7 +631,9 @@ func main() {
 			log.Println("🧹 Cleaning up...")
 
 			// Clear Discord presence before exit
-			bridge.ClearPresence()
+			if err := bridge.ClearPresence(); err != nil {
+				log.Printf("⚠️  Failed to clear Discord presence: %v", err)
+			}
 			bridge.Disconnect()
 
 			log.Println("👋 Goodbye!")
@@ -495,48 +645,51 @@ func main() {
 // pollAndUpdate checks Apple Music state and updates Discord accordingly
 func pollAndUpdate(bridge *Bridge) {
 	// Try to connect if we aren't already
-	if !bridge.connected {
+	if !bridge.IsConnected() {
 		if err := bridge.Connect(); err != nil {
 			// Don't log spam every 10s, maybe just debug or silence
 			// We'll keep it silent to avoid log flooding unless we want to debug
-			return 
+			return
 		}
 	}
 
-	state, err := GetPlayerState()
+	state, err := getPlayerState()
 	if err != nil {
 		// Also silence this slightly to avoid log flooding in background
-		// log.Printf("⚠️  Error checking player state: %v", err) 
+		// log.Printf("⚠️  Error checking player state: %v", err)
 		return
 	}
 
 	switch state {
 	case StateNotRunning:
-		if bridge.lastState != StateNotRunning {
+		if bridge.LastState() != StateNotRunning {
 			log.Println("💤 Music app not running")
-			bridge.ClearPresence()
-			bridge.lastState = StateNotRunning
-			bridge.lastTrack = nil
+			if err := bridge.ClearPresence(); err != nil {
+				return
+			}
+			bridge.setLastState(StateNotRunning, nil)
 		}
 
 	case StatePaused:
-		if bridge.lastState != StatePaused {
+		if bridge.LastState() != StatePaused {
 			log.Println("⏸️  Playback paused")
-			bridge.ClearPresence()
-			bridge.lastState = StatePaused
+			if err := bridge.ClearPresence(); err != nil {
+				return
+			}
+			bridge.setLastState(StatePaused, nil)
 		}
 
 	case StatePlaying:
-		track, err := GetCurrentTrack()
+		track, err := getCurrentTrack()
 		if err != nil {
 			log.Printf("⚠️  Error getting track info: %v", err)
 			return
 		}
 
 		if bridge.ShouldUpdate(track, state) {
-			bridge.UpdatePresence(track, state)
-			bridge.lastTrack = track
-			bridge.lastState = state
+			if err := bridge.UpdatePresence(track, state); err != nil {
+				return
+			}
 		}
 	}
 }
