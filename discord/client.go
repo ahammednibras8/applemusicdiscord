@@ -8,9 +8,16 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"time"
+)
+
+const (
+	dialTimeout  = 2 * time.Second
+	ipcTimeout   = 5 * time.Second
+	maxFrameSize = 4 << 20 // 4 MiB safety cap for incoming IPC frames
 )
 
 // Activity Types
@@ -95,23 +102,31 @@ type Client struct {
 	clientID string
 	conn     net.Conn
 	logged   bool
+	dial     func() (net.Conn, error)
 }
 
 // NewClient creates a new Discord RPC client
 func NewClient(clientID string) *Client {
 	return &Client{
 		clientID: clientID,
+		dial:     openSocket,
 	}
 }
 
 // Login connects to Discord RPC
 func (c *Client) Login() error {
-	if c.logged {
+	if c.logged && c.conn != nil {
 		return nil
+	}
+	c.Logout()
+
+	dial := c.dial
+	if dial == nil {
+		dial = openSocket
 	}
 
 	// Find Discord socket
-	conn, err := openSocket()
+	conn, err := dial()
 	if err != nil {
 		return fmt.Errorf("failed to connect to Discord: %w", err)
 	}
@@ -120,15 +135,18 @@ func (c *Client) Login() error {
 	// Send handshake
 	payload, err := json.Marshal(handshake{"1", c.clientID})
 	if err != nil {
+		c.Logout()
 		return err
 	}
 
 	if err := c.send(0, payload); err != nil {
+		c.Logout()
 		return err
 	}
 
 	// Read response (we don't parse it, just confirm connection)
 	if _, err := c.receive(); err != nil {
+		c.Logout()
 		return fmt.Errorf("handshake failed: %w", err)
 	}
 
@@ -139,7 +157,7 @@ func (c *Client) Login() error {
 // Logout disconnects from Discord RPC
 func (c *Client) Logout() {
 	if c.conn != nil {
-		c.conn.Close()
+		_ = c.conn.Close()
 		c.conn = nil
 	}
 	c.logged = false
@@ -147,7 +165,8 @@ func (c *Client) Logout() {
 
 // SetActivity updates the Discord Rich Presence
 func (c *Client) SetActivity(activity Activity) error {
-	if !c.logged {
+	if !c.logged || c.conn == nil {
+		c.Logout()
 		return fmt.Errorf("not logged in")
 	}
 
@@ -215,32 +234,65 @@ func (c *Client) ClearActivity() error {
 
 // send writes a message to the Discord socket
 func (c *Client) send(opcode uint32, payload []byte) error {
+	conn := c.conn
+	if conn == nil {
+		c.Logout()
+		return fmt.Errorf("not connected")
+	}
+
+	if err := conn.SetWriteDeadline(time.Now().Add(ipcTimeout)); err != nil {
+		c.Logout()
+		return err
+	}
+
 	header := make([]byte, 8)
 	binary.LittleEndian.PutUint32(header[0:4], opcode)
 	binary.LittleEndian.PutUint32(header[4:8], uint32(len(payload)))
 
-	if _, err := c.conn.Write(header); err != nil {
+	if _, err := conn.Write(header); err != nil {
+		c.Logout()
 		return err
 	}
-	if _, err := c.conn.Write(payload); err != nil {
+	if _, err := conn.Write(payload); err != nil {
+		c.Logout()
 		return err
 	}
+	_ = conn.SetWriteDeadline(time.Time{})
 	return nil
 }
 
 // receive reads a message from the Discord socket
 func (c *Client) receive() ([]byte, error) {
+	conn := c.conn
+	if conn == nil {
+		c.Logout()
+		return nil, fmt.Errorf("not connected")
+	}
+
+	if err := conn.SetReadDeadline(time.Now().Add(ipcTimeout)); err != nil {
+		c.Logout()
+		return nil, err
+	}
+
 	header := make([]byte, 8)
-	if _, err := c.conn.Read(header); err != nil {
+	if _, err := io.ReadFull(conn, header); err != nil {
+		c.Logout()
 		return nil, err
 	}
 
 	length := binary.LittleEndian.Uint32(header[4:8])
+	if length > maxFrameSize {
+		c.Logout()
+		return nil, fmt.Errorf("Discord IPC frame too large: %d bytes", length)
+	}
+
 	data := make([]byte, length)
-	if _, err := c.conn.Read(data); err != nil {
+	if _, err := io.ReadFull(conn, data); err != nil {
+		c.Logout()
 		return nil, err
 	}
 
+	_ = conn.SetReadDeadline(time.Time{})
 	return data, nil
 }
 
@@ -269,7 +321,7 @@ func openSocket() (net.Conn, error) {
 		}
 		for i := 0; i < 10; i++ {
 			path := fmt.Sprintf("%s/discord-ipc-%d", tmpDir, i)
-			conn, err := net.Dial("unix", path)
+			conn, err := net.DialTimeout("unix", path, dialTimeout)
 			if err == nil {
 				return conn, nil
 			}
